@@ -18,6 +18,7 @@
 
 #include <Arduino.h>
 #include <M5Dial.h>
+#include <M5Unified.h>
 #include <Preferences.h>
 #include <WiFi.h>
 #include <HTTPClient.h>
@@ -29,6 +30,10 @@
 #include <esp_log.h>
 #include <esp_system.h>
 #include "Config.h"
+#include "GameConfiguration.h"
+#include "BadgeCatalog.h"
+#include "CheckpointDial.h"
+#include "DialScreen.h"
 #include "MissionBase.h"
 #include "FreeRoamMission.h"
 #include "StateManager.h"
@@ -36,11 +41,15 @@
 #include "OTAUpdate.h"
 #include "GuruLogo.h"
 #include "Sounds.h"
+#include "MissionModules.h"
+#include "SafeCrackMiniGame.h"
 #include <unit_audioplayer.hpp>
 
 // ===== External AudioPlayer (Unit AudioPlayer on Port B) =====
 AudioPlayerUnit audioPlayer;
 bool audioPlayerReady = false;
+MissionModules missionModules;
+SafeCrackMiniGame safeCrack(missionModules);
 
 // ===== WiFi credentials (editable per deployment) =====
 const char* WIFI_SSID     = DEFAULT_WIFI_SSID;
@@ -57,6 +66,27 @@ const WiFiCredential WIFI_PRESETS[] = {
 const int NUM_WIFI_PRESETS = sizeof(WIFI_PRESETS) / sizeof(WIFI_PRESETS[0]);
 
 // Location names (25: 24 production + 1 dev)
+// Shared by bootstrap validation and scan routing. Privileged cards stay locally provisioned.
+const char* reservedGameTagRole(const String& uid) {
+  if (uid.isEmpty()) return nullptr;
+  const String* groups[] = { COMPLETE_TAGS, FULL_RESET_TAGS, RESET_TAG, BADGE_RESET_TAGS,
+    SCRUB_MISSION_TAGS, ADMIN_BADGE_TAGS };
+  const int sizes[] = { NUM_COMPLETE_TAGS, NUM_FULL_RESET_TAGS, NUM_RESET_TAGS, NUM_BADGE_RESET_TAGS,
+    NUM_SCRUB_MISSION_TAGS, NUM_ADMIN_BADGE_TAGS };
+  const char* roles[] = { "mission completion", "factory reset", "mission reset", "badge reset",
+    "mission scrub", "admin" };
+  for (int group = REMOTE_GAME_CONFIGURATION ? 1 : 0; group < 6; ++group) for (int i = 0; i < sizes[group]; ++i)
+    if (GameConfiguration::normalizeUid(groups[group][i]) == uid) return roles[group];
+  for (int i = 0; i < NUM_WIFI_CONFIG_TAGS; ++i)
+    if (GameConfiguration::normalizeUid(WIFI_CONFIG_TAGS[i]) == uid) return "Wi-Fi setup";
+  for (int i = 0; i < NUM_WIFI_PRESETS; ++i)
+    if (GameConfiguration::normalizeUid(WIFI_PRESETS[i].tagUID) == uid) return "Wi-Fi preset";
+  for (const auto& tag : OTA_TRIGGER_UIDS)
+    if (GameConfiguration::normalizeUid(tag) == uid) return "firmware update";
+  return nullptr;
+}
+
+#if !REMOTE_GAME_CONFIGURATION
 const char* LOCATION_NAMES[] = {
     "Allens Corner Store",              // 0
     "Grizzly Gas",                      // 1
@@ -84,6 +114,9 @@ const char* LOCATION_NAMES[] = {
     "Laceys Lounge",                    // 23
     "Guru Home"                         // 24 - DEV LOCATION
 };
+#else
+const char* LOCATION_NAMES[] = { "" };
+#endif
 
 // Dev mode flag (global, accessible by missions)
 bool devMode = false;
@@ -174,6 +207,7 @@ const char* resetReasonName(esp_reset_reason_t reason) {
     case ESP_RST_DEEPSLEEP: return "DEEPSLEEP";
     case ESP_RST_BROWNOUT: return "BROWNOUT";
     case ESP_RST_SDIO: return "SDIO";
+    case ESP_RST_USB: return "USB";
     default: return "UNKNOWN";
   }
 }
@@ -334,7 +368,9 @@ enum TrackerState : int {
   WIFI_CONFIG,
   CONFIRM_PLAYERS,
   RELAY_WAIT_BADGE,
-  WAIT_FOR_NPC_TOKEN
+  WAIT_FOR_NPC_TOKEN,
+  SAFE_CRACK,
+  WAIT_FOR_GAME_CONFIG
 };
 
 const char* stateName(TrackerState s) {
@@ -347,6 +383,8 @@ const char* stateName(TrackerState s) {
     case WIFI_CONFIG:          return "WIFI_CONFIG";
     case CONFIRM_PLAYERS:      return "CONFIRM_PLAYERS";
     case RELAY_WAIT_BADGE:     return "RELAY_WAIT_BADGE";
+    case WAIT_FOR_GAME_CONFIG: return "WAIT_FOR_GAME_CONFIG";
+    case SAFE_CRACK:           return "SAFE_CRACK";
     default:                   return "UNKNOWN";
   }
 }
@@ -402,6 +440,7 @@ public:
   }
 
   void debugClearNpcAssignment() {
+    if (checkpointMode()) { reset(); return; }
     stateManager.clearStoryNpcToken();
     stateManager.clearStoryNpcName();
     stateManager.clearStoryNpcLootId();
@@ -534,8 +573,8 @@ public:
       Serial.printf("[UI] %lums  Confirm acknowledged - deploying\n", millis());
       playConfirmSelectTone();
       displayMultiLineMessage("PLAYERS CONFIRMED", "DEPLOYING...", COLOR_INFO);
-      delay(220);
-      grantNpcStarterRewardsToConfirmedPlayers();
+      pendingNpcStarterRewards = playerCount > 0 && storyNpcRewardSpec.length() > 0;
+      pendingNpcStarterRewardsAt = millis() + 2000UL;
       if (currentMode == MODE_STORY_MISSION_WIDGET) {
         trackerState = WAIT_FOR_MISSION_CARD;
         displayMultiLineMessage("STORY ROUND", "SCAN MISSION UUID", COLOR_INFO);
@@ -553,14 +592,12 @@ public:
     if (trackerState != CONFIRM_PLAYERS) return false;
 
     int cx = M5Dial.Display.width() / 2;
-    bool yesTap = (x >= cx - 55 && x <= cx + 55 && y >= 105 && y <= 141);
-    bool noTap  = (x >= cx - 55 && x <= cx + 55 && y >= 153 && y <= 189);
+    bool yesTap = (y >= 96 && y <= 149);
+    bool noTap  = (y >= 150 && y <= 205);
 
     if (!yesTap && !noTap) return false;
 
     confirmSelection = yesTap ? 0 : 1;
-    displayConfirmPlayers();
-    playConfirmSelectTone();
     applyConfirmPlayersSelection();
     return true;
   }
@@ -580,6 +617,10 @@ public:
     Serial.printf("[BOOT] before logger.begin heap=%u\n", (unsigned)ESP.getFreeHeap());
     logger.begin();
     Serial.printf("[BOOT] after logger.begin heap=%u\n", (unsigned)ESP.getFreeHeap());
+    if (!ensureGameConfiguration()) { showGameConfigurationWait(); return; }
+    if (REMOTE_GAME_CONFIGURATION && !ensureBadgeCatalog()) { showGameConfigurationWait(); return; }
+    if (REMOTE_GAME_CONFIGURATION) checkpointDial.begin(DEVICE_GAME_ID);
+    else autoAssignConfiguredNpc();
     activeMissionTimeoutMs = sanitizeMissionTimeoutMs(stateManager.getMissionTimeoutMs());
     Serial.printf("[BOOT] %lums  Mission timeout: %lu minutes\n", millis(), activeMissionTimeoutMs / 60000UL);
     storyNpcToken = normalizeRfidToken(stateManager.getStoryNpcToken());
@@ -604,6 +645,8 @@ public:
     const char* modeLabel = currentMode == MODE_RELAY ? "Relay" : (currentMode == MODE_STORY_MISSION_WIDGET ? "Story Round" : "Mission Widget");
     Serial.printf("[BOOT] %lums  Mode: %s\n", millis(), modeLabel);
     logger.log("Boot: " + String(modeLabel));
+
+    if (REMOTE_GAME_CONFIGURATION && currentMode != MODE_RELAY) { trackerState = WAIT_FOR_BADGE; checkpointDial.redraw(); checkpointDial.update(); return; }
 
     if (currentMode == MODE_MISSION_WIDGET || currentMode == MODE_STORY_MISSION_WIDGET) {
       trackerState = storyNpcToken.length() > 0 ? WAIT_FOR_BADGE : WAIT_FOR_NPC_TOKEN;
@@ -630,10 +673,100 @@ public:
     }
   }
 
+  void showGameConfigurationWait() {
+    trackerState = WAIT_FOR_GAME_CONFIG;
+    waitingForBadge = false;
+    Serial.println("[CONFIG] " + gameConfiguration.error());
+    M5Dial.Display.fillScreen(isVaultTheme() ? vaultBg() : TFT_BLACK);
+    if (isVaultTheme()) drawVaultBackdrop();
+    M5Dial.Display.setTextDatum(MC_DATUM);
+    M5Dial.Display.setTextSize(1);
+    M5Dial.Display.setTextColor(isVaultTheme() ? vaultPrimaryBright() : TFT_ORANGE);
+    M5Dial.Display.drawString("GAME SETUP NEEDED", 120, 40);
+    M5Dial.Display.setTextColor(TFT_WHITE);
+    String remaining = gameConfiguration.error();
+    if (remaining.isEmpty()) remaining = "Game configuration has not loaded.";
+    remaining.replace('\n', ' ');
+    // Keep diagnostics inside the round display. The complete reason is also on Serial.
+    for (int line = 0; line < 8 && !remaining.isEmpty(); ++line) {
+      remaining.trim();
+      int end = remaining.length();
+      while (end > 1 && M5Dial.Display.textWidth(remaining.substring(0, end)) > 184) --end;
+      if (end < (int)remaining.length()) {
+        int space = remaining.lastIndexOf(' ', end);
+        if (space > 0) end = space;
+      }
+      String text = remaining.substring(0, end);
+      if (line == 7 && end < (int)remaining.length()) text = "See Serial for details";
+      M5Dial.Display.drawString(text, 120, 68 + line * 14);
+      remaining = remaining.substring(end);
+    }
+    M5Dial.Display.setTextColor(isVaultTheme() ? vaultPrimaryBright() : TFT_ORANGE);
+    M5Dial.Display.drawString("PRESS TO RETRY", 120, 198);
+  }
+
+  bool ensureGameConfiguration() {
+    if (!REMOTE_GAME_CONFIGURATION) return true;
+    if (!gameConfiguration.ready() && !gameConfiguration.load(DEVICE_GAME_ID)) {
+      displayMultiLineMessage("LOADING GAME", "CONNECTING...", COLOR_INFO);
+      if (!connectToWiFi()) {
+        gameConfiguration.invalidate("Wi-Fi unavailable; check the venue Wi-Fi preset");
+        shutdownWiFi();
+        return false;
+      }
+      bool loaded = gameConfiguration.download(DEVICE_GAME_ID);
+      shutdownWiFi();
+      if (!loaded) return false;
+    }
+    if (!stateManager.bindGameConfiguration(gameConfiguration.binding())) {
+      gameConfiguration.invalidate("Could not bind saved game state");
+      return false;
+    }
+    gameConfiguration.printStatus();
+    return true;
+  }
+
+  bool ensureBadgeCatalog() {
+    if (badgeCatalog.load(DEVICE_GAME_ID)) return true;
+    displayMultiLineMessage("LOADING BADGES", "CONNECTING...", COLOR_INFO);
+    if (!connectToWiFi()) {
+      gameConfiguration.invalidate("Wi-Fi unavailable; badge catalog needs download");
+      shutdownWiFi();
+      return false;
+    }
+    bool loaded = badgeCatalog.refresh(DEVICE_GAME_ID);
+    String error = badgeCatalog.error();
+    shutdownWiFi();
+    if (!loaded) {
+      gameConfiguration.invalidate(error.length() ? error : "Badge catalog download failed");
+      return false;
+    }
+    return true;
+  }
+
+  void autoAssignConfiguredNpc() {
+    if (!REMOTE_GAME_CONFIGURATION || stateManager.hasStoryNpcToken()) return;
+    const String token = gameConfiguration.defaultNpcTag();
+    if (token.isEmpty()) return; // Several NPCs: retain the one-time physical assignment scan.
+    String name, lootId, rewards, error;
+    if (!lookupNpcAssignmentForToken(token, name, lootId, rewards, error)) {
+      Serial.println("[CONFIG] NPC assignment needs a tag scan: " + error);
+      return;
+    }
+    stateManager.setStoryNpcToken(token);
+    stateManager.setStoryNpcName(name);
+    stateManager.setStoryNpcLootId(lootId);
+    stateManager.setStoryNpcRewardSpec(rewards);
+  }
+
   // ============================================================
   // restoreFromSavedSnapshot() Ã¢â‚¬â€ power-loss recovery
   // ============================================================
+  bool checkpointMode() const { return REMOTE_GAME_CONFIGURATION && currentMode != MODE_RELAY; }
+
   bool restoreFromSavedSnapshot() {
+    if (checkpointMode()) { checkpointDial.redraw(); return gameConfiguration.ready(); }
+    if (REMOTE_GAME_CONFIGURATION && !gameConfiguration.ready()) return false;
     if ((currentMode == MODE_MISSION_WIDGET || currentMode == MODE_STORY_MISSION_WIDGET)
         && !stateManager.hasStoryNpcToken()) {
       trackerState = WAIT_FOR_NPC_TOKEN;
@@ -746,6 +879,10 @@ public:
   // processCardScan() Ã¢â‚¬â€ main RFID dispatch
   // ============================================================
   void processCardScan(String cardUID) {
+    if (trackerState == SAFE_CRACK) {
+      safeCrack.handleBadge(cardUID);
+      return;
+    }
     static String lastScannedTag = "";
     if (cardUID != lastScannedTag) {
       stateManager.saveSessionSnapshot(
@@ -812,6 +949,29 @@ public:
     }
 
     // Ã¢â€â‚¬Ã¢â€â‚¬ Relay mode Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬
+    if (REMOTE_GAME_CONFIGURATION && !gameConfiguration.ready()) {
+      for (int i = 0; i < NUM_WIFI_CONFIG_TAGS; ++i) {
+        if (cardUID == WIFI_CONFIG_TAGS[i]) {
+          trackerState = WIFI_CONFIG;
+          displayMultiLineMessage(DisplayText::WIFI_CONFIG_MODE, DisplayText::WIFI_SCAN_SSID, COLOR_PROCESSING);
+          return;
+        }
+      }
+      showGameConfigurationWait();
+      return;
+    }
+
+    if (checkpointMode()) {
+      const char* role = reservedGameTagRole(GameConfiguration::normalizeUid(cardUID));
+      if (role && (strcmp(role, "mission reset") == 0 || strcmp(role, "badge reset") == 0 || strcmp(role, "mission scrub") == 0)) {
+        checkpointDial.reset(); return;
+      }
+      if (role && strcmp(role, "Wi-Fi setup") == 0) { trackerState = WIFI_CONFIG; displayMultiLineMessage(DisplayText::WIFI_CONFIG_MODE, DisplayText::WIFI_SCAN_SSID, COLOR_PROCESSING); return; }
+      if (role) { DialScreen::message("CONTROL CARD", role, "Use the admin menu"); return; }
+      checkpointDial.tag(cardUID, [this]() { return connectToWiFi(); }, [this]() { shutdownWiFi(); });
+      return;
+    }
+
     // First-run dial assignment. Store the NPC-linked Loot/Item UUID in NVS.
     if (trackerState == WAIT_FOR_NPC_TOKEN) {
       String token = normalizeRfidToken(cardUID);
@@ -953,7 +1113,7 @@ public:
       playerUUIDs[playerCount++] = cardUID;
       Serial.printf("[ACTION] %lums  Player %d registered: %s\n", millis(), playerCount, cardUID.c_str());
       logger.log("Player " + String(playerCount) + ": " + cardUID);
-      displayMessage("Player Added", COLOR_SUCCESS, 1500);
+      playSuccessTone();
       displayPlayerRegistration();
       currentBadgeUID = playerUUIDs[0];
       persistPlayerList();
@@ -1082,6 +1242,19 @@ public:
   void handleButtonPress() {
     Serial.printf("[ACTION] %lums  Button pressed (state: %s)\n", millis(), stateName(trackerState));
 
+    if (trackerState == SAFE_CRACK) {
+      safeCrack.handleConfirm();
+      return;
+    }
+
+    if (trackerState == WAIT_FOR_GAME_CONFIG) {
+      if (ensureGameConfiguration()) ESP.restart();
+      else showGameConfigurationWait();
+      return;
+    }
+
+    if (checkpointMode() && trackerState != ADMIN_MODE && trackerState != WIFI_CONFIG && trackerState != SAFE_CRACK) { checkpointDial.press(); return; }
+
     // Admin mode button
     if (trackerState == ADMIN_MODE) {
       if (!adminInMenu) {
@@ -1146,11 +1319,36 @@ public:
   // update() Ã¢â‚¬â€ called every loop iteration
   // ============================================================
   void update() {
+    if (trackerState == SAFE_CRACK) {
+      safeCrack.update();
+      if (safeCrack.isFinished()) {
+        trackerState = ADMIN_MODE;
+        adminInMenu = true;
+        adminMenuSelection = 8;
+        displayAdminMode();
+      }
+      return;
+    }
+
+    if (REMOTE_GAME_CONFIGURATION && !gameConfiguration.ready() && trackerState != ADMIN_MODE && trackerState != WIFI_CONFIG) {
+      if (trackerState != WAIT_FOR_GAME_CONFIG) showGameConfigurationWait();
+      return;
+    }
+
+    if (checkpointMode() && trackerState != ADMIN_MODE && trackerState != WIFI_CONFIG) { checkpointDial.update(); return; }
+
     if (currentMode == MODE_RELAY && WiFi.status() != WL_CONNECTED && millis() - lastWiFiReconnectAttemptMs >= WIFI_BACKGROUND_RECONNECT_INTERVAL_MS) {
       lastWiFiReconnectAttemptMs = millis();
       Serial.printf("[WIFI] %lums  Background reconnect attempt\n", millis());
       logger.log("WiFi: background reconnect");
       WiFi.reconnect();
+    }
+
+    if (pendingNpcStarterRewards && trackerState == RUN_MISSION && currentMission &&
+        (long)(millis() - pendingNpcStarterRewardsAt) >= 0) {
+      pendingNpcStarterRewards = false;
+      Serial.printf("[NPC REWARD] %lums  Delivering queued starter rewards\n", millis());
+      grantNpcStarterRewardsToConfirmedPlayers();
     }
 
     // Screen timeout
@@ -1323,10 +1521,12 @@ public:
       {"L", 0x2104,        "VIEW","LOG",       "Mission event history", TFT_YELLOW},
       {"?", TFT_DARKCYAN,  "SCAN TAG","INFO",  "Identify any card", TFT_CYAN},
       {"N", TFT_DARKGREEN, "NPC TAG","RESET",  "Clear saved NPC assignment", TFT_GREEN},
+      {"C", TFT_MAROON,    "SAFE","CRACK",     "Launch the vault mini-game", TFT_ORANGE},
       {"X", TFT_BLACK,     "EXIT","ADMIN",     "Return to Main", TFT_WHITE},
+      {"U", TFT_NAVY, "REFRESH", "GAME SETUP", "Download Creator settings", TFT_CYAN},
     };
 
-    if (adminMenuSelection == 8) {
+    if (adminMenuSelection == 9) {
       // Exit icon
       M5Dial.Lcd.drawRect(cx - 20, cy - 35, 40, 50, TFT_RED);
       M5Dial.Lcd.drawLine(cx - 20, cy - 10, cx + 20, cy - 10, TFT_RED);
@@ -1356,6 +1556,8 @@ public:
   }
 
   void exitAdminMode() {
+    if (checkpointMode() && gameConfiguration.ready()) { trackerState = WAIT_FOR_BADGE; checkpointDial.redraw(); checkpointDial.update(); return; }
+    if (REMOTE_GAME_CONFIGURATION && !gameConfiguration.ready()) { showGameConfigurationWait(); return; }
     const char* modeLabel = currentMode == MODE_RELAY ? "Relay" : (currentMode == MODE_STORY_MISSION_WIDGET ? "Story Round" : "Mission");
     Serial.printf("[ACTION] %lums  Exiting admin mode (mode: %s)\n", millis(), modeLabel);
     adminInMenu = true; adminMenuSelection = 0;
@@ -2037,13 +2239,8 @@ public:
     for (int i = 0; i < NUM_WIFI_CONFIG_TAGS; i++) if (tagUID == WIFI_CONFIG_TAGS[i]) return "WIFI CONFIG TAG #" + String(i+1);
     for (int i = 0; i < NUM_ADMIN_BADGE_TAGS; i++) if (tagUID == ADMIN_BADGE_TAGS[i]) return "ADMIN BADGE #" + String(i+1);
     for (int i = 0; i < NUM_MISSION_CARD_TAGS; i++) if (!MISSION_CARD_TAGS[i].isEmpty() && tagUID == MISSION_CARD_TAGS[i]) return "MISSION CARD\\nHEIST #" + String(i+1);
-    for (int i = 0; i < TOTAL_LOCATIONS; i++) {
-      const LocationInfo& loc = POI_LOCATIONS[i];
-      for (int j = 0; j < 3; j++) { if (!loc.weaponTags[j].isEmpty()   && tagUID == loc.weaponTags[j])   return "LOCATION\\n" + String(loc.name) + "\\nWEAPONS"; }
-      for (int j = 0; j < 3; j++) { if (!loc.securityTags[j].isEmpty() && tagUID == loc.securityTags[j]) return "LOCATION\\n" + String(loc.name) + "\\nSECURITY"; }
-      for (int j = 0; j < 3; j++) { if (!loc.vehicleTags[j].isEmpty()  && tagUID == loc.vehicleTags[j])  return "LOCATION\\n" + String(loc.name) + "\\nVEHICLE"; }
-      for (int j = 0; j < 3; j++) { if (!loc.moneyTags[j].isEmpty()    && tagUID == loc.moneyTags[j])    return "LOCATION\\n" + String(loc.name) + "\\nMONEY"; }
-    }
+    int location = missionLocationForTag(tagUID);
+    if (location >= 0) return "LOCATION\\n" + missionLocationName(location);
     return "UNKNOWN TAG\\n" + tagUID;
   }
 
@@ -2082,11 +2279,21 @@ public:
   }
 
   void fullReset() {
+    if (REMOTE_GAME_CONFIGURATION && !checkpointDial.reset(true)) { displayError("Storage erase failed"); return; }
+    if (REMOTE_GAME_CONFIGURATION) {
+      if (!gameConfiguration.clear()) { showGameConfigurationWait(); return; }
+      stateManager.clearAll(false);
+      stateManager.clearCompletedBadges();
+      logger.clearLog();
+      // Reboot into first-run download. Firmware credentials remain provisioned.
+      ESP.restart();
+      return;
+    }
     Serial.printf("[ACTION] %lums  fullReset Ã¢â‚¬â€ clearing all data\n", millis());
     if (currentMission) { delete currentMission; currentMission = nullptr; }
     playSound(SND_RESET, SND_RESET_LEN, 255, "RESET", EXT_RESET);
     displayMessage(DisplayText::FULL_RESET, COLOR_WARNING, 2000);
-    stateManager.clearAll(); stateManager.clearCompletedBadges();
+    stateManager.clearAll(false); stateManager.clearCompletedBadges();
     stateManager.clearSavedTrackerState(); stateManager.clearSavedMissionStart();
     stateManager.clearMissionStartTime(); stateManager.clearMissionTimeoutMs(); stateManager.clearLockedDifficulty();
     currentBadgeUID = ""; currentMissionCardUID = "";
@@ -2120,6 +2327,10 @@ public:
   }
 
   void reset(bool bypassCooldown = true) {
+    if (checkpointMode()) {
+      if (checkpointDial.reset()) trackerState = WAIT_FOR_BADGE;
+      return;
+    }
     Serial.printf("[ACTION] %lums  reset (bypassCooldown=%s)\n", millis(), bypassCooldown ? "true" : "false");
     if (currentMission) { delete currentMission; currentMission = nullptr; }
     for (int i = 0; i < MAX_PLAYERS; i++) playerUUIDs[i] = "";
@@ -2245,6 +2456,8 @@ private:
   String storyNpcLootId;
   String storyNpcRewardSpec;
   std::set<String> npcStarterRewardGrantedBadges;
+  bool pendingNpcStarterRewards = false;
+  unsigned long pendingNpcStarterRewardsAt = 0;
   bool relayLastSuccess = false;
   unsigned long lastActivityMs = 0;
   unsigned long lastWiFiReconnectAttemptMs = 0;
@@ -2407,14 +2620,14 @@ private:
     return code > 0;
   }
 
-  void grantNpcStarterRewardsToBadge(const String& badgeUuid) {
+  void grantNpcStarterRewardsToBadge(const String& badgeUuid, bool keepWiFiConnected = false) {
     String normalizedBadge = removeSpaces(badgeUuid);
     if (normalizedBadge.length() == 0 || storyNpcRewardSpec.length() == 0) return;
     if (npcStarterRewardGrantedBadges.count(normalizedBadge)) return;
 
     if (!connectToWiFi()) {
       logger.log("NPC reward grant: WiFi unavailable");
-      shutdownWiFi();
+      if (!keepWiFiConnected) shutdownWiFi();
       return;
     }
 
@@ -2426,7 +2639,7 @@ private:
     DynamicJsonDocument rewardsDoc(1024);
     if (deserializeJson(rewardsDoc, storyNpcRewardSpec)) {
       logger.log("NPC rewards grant parse failed");
-      shutdownWiFi();
+      if (!keepWiFiConnected) shutdownWiFi();
       return;
     }
 
@@ -2450,7 +2663,7 @@ private:
       }
     }
 
-    shutdownWiFi();
+    if (!keepWiFiConnected) shutdownWiFi();
     if (sawReward && allOk) {
       npcStarterRewardGrantedBadges.insert(normalizedBadge);
       logger.log("NPC rewards granted to badge: " + normalizedBadge);
@@ -2462,10 +2675,16 @@ private:
 
   void grantNpcStarterRewardsToConfirmedPlayers() {
     if (playerCount <= 0 || storyNpcRewardSpec.length() == 0) return;
+    if (!connectToWiFi()) {
+      logger.log("NPC reward grant: WiFi unavailable");
+      shutdownWiFi();
+      return;
+    }
     for (int i = 0; i < playerCount; i++) {
       if (playerUUIDs[i].length() == 0) continue;
-      grantNpcStarterRewardsToBadge(playerUUIDs[i]);
+      grantNpcStarterRewardsToBadge(playerUUIDs[i], true);
     }
+    shutdownWiFi();
   }
 
   static bool jsonArrayHasText(const JsonArray& arr, const char* wanted) {
@@ -2620,6 +2839,7 @@ private:
 
   // Start a mission with common timer init
   void startMission(MissionBase* m, void (*configure)(MissionBase*)) {
+    if (REMOTE_GAME_CONFIGURATION && !gameConfiguration.ready()) { delete m; showGameConfigurationWait(); return; }
     if (currentMission) delete currentMission;
     currentMission = m;
     if (configure) configure(currentMission);
@@ -2640,6 +2860,7 @@ private:
   }
 
   int findStoryPoiIndex(const String& name) {
+    if (REMOTE_GAME_CONFIGURATION) return -1; // Never match an unverified tag by display name.
     String wanted = normalizeStoryPoiName(name);
     for (int i = 0; i < TOTAL_LOCATIONS; i++) {
       if (wanted == normalizeStoryPoiName(String(LOCATION_NAMES[i]))) return i;
@@ -2664,6 +2885,7 @@ private:
   }
 
   int findStoryPoiIndexByUuid(const String& uuid) {
+    if (REMOTE_GAME_CONFIGURATION) return gameConfiguration.findUuid(uuid);
     const String wanted = normalizeRfidToken(uuid);
     if (wanted.length() == 0) return -1;
     for (int i = 0; i < TOTAL_LOCATIONS; i++) {
@@ -2804,6 +3026,7 @@ private:
   }
 
   void startStoryRoundFlow(bool showSplash, const String& missionUuid) {
+    if (REMOTE_GAME_CONFIGURATION && !gameConfiguration.ready()) { showGameConfigurationWait(); return; }
     // Mission Widget keeps the Free Roam presentation, but the assigned NPC
     // token selects the server-generated shared mission for the active round.
     const bool automaticFreeRoam = currentMode == MODE_MISSION_WIDGET;
@@ -2833,7 +3056,7 @@ private:
     }
     String starterLootId = stateManager.getStoryNpcLootId();
     if (starterLootId.length() > 0) request["starter_loot_id"] = starterLootId;
-    request["npc_id"] = STORY_NPC_ID;
+    request["npc_id"] = REMOTE_GAME_CONFIGURATION ? gameConfiguration.npcIdForTag(missionUuid) : String(STORY_NPC_ID);
     JsonArray players = request.createNestedArray("player_uuids");
     for (int i = 0; i < playerCount; i++) players.add(removeSpaces(playerUUIDs[i]));
     String payload;
@@ -2844,7 +3067,6 @@ private:
     if (showSplash) {
       Serial.printf("[STORY] %lums  Showing mission start screen\n", millis());
       drawMissionStartingScreen();
-      delay(900);
     }
     Serial.printf("[STORY] %lums  Connecting to WiFi for round manifest\n", millis());
     if (!connectToWiFi()) {
@@ -2966,6 +3188,7 @@ private:
 
     JsonArray poisArrayFilter = filter.createNestedArray("pois");
     JsonObject poisFilter = poisArrayFilter.createNestedObject();
+    poisFilter["id"] = true;
     poisFilter["name"] = true;
     poisFilter["uuid"] = true;
 
@@ -3073,6 +3296,8 @@ private:
       displayName.replace("~", " ");
       displayName.trim();
       int localIndex = findStoryPoiIndexByUuid(poiUuid);
+      if (REMOTE_GAME_CONFIGURATION && localIndex >= 0 &&
+          gameConfiguration.findId(pois[i]["id"].as<String>()) != localIndex) localIndex = -1;
       if (localIndex < 0) {
         localIndex = findStoryPoiIndex(poiName);
       }
@@ -3085,7 +3310,7 @@ private:
         shutdownWiFi();
         return;
       }
-      if (displayName.length() == 0) displayName = String(LOCATION_NAMES[localIndex]);
+      if (displayName.length() == 0) displayName = missionLocationName(localIndex);
       selected += String(localIndex);
       selectedNames += displayName;
       Serial.printf("[STORY] POI %d/%d: %s (uuid=%s) -> local %d\n",
@@ -3112,7 +3337,7 @@ private:
                   returnedMissionName.c_str(), returnedNpcName.c_str(),
                   roundKey.c_str());
 
-    shutdownWiFi();
+    if (!pendingNpcStarterRewards) shutdownWiFi();
     playSound(SND_BADGE_SCAN, SND_BADGE_SCAN_LEN, 255, "BADGE_SCAN", EXT_BADGE_SCAN);
     startMission(new FreeRoamMission(stateManager), nullptr);
   }
@@ -3193,7 +3418,22 @@ private:
         adminInMenu = true;
         displayScanNpcToken();
         break;
-      case 8: exitAdminMode(); break;
+      case 8:
+        logger.log("Admin: Safe Crack launched");
+        trackerState = SAFE_CRACK;
+        safeCrack.begin();
+        break;
+      case 9: exitAdminMode(); break;
+      case 10: {
+        if (checkpointDial.hasUnpaidRun()) { DialScreen::message("FINISH YOUR RUN", "Return to the NPC before refreshing setup."); delay(2000); displayAdminMode(); break; }
+        DialScreen::message("REFRESH GAME SETUP", "Connecting to Creator settings");
+        bool ok = connectToWiFi() && gameConfiguration.download(DEVICE_GAME_ID);
+        String error = gameConfiguration.error();
+        shutdownWiFi();
+        if (ok) { checkpointDial.reset(); ESP.restart(); }
+        else { gameConfiguration.load(DEVICE_GAME_ID); DialScreen::message("REFRESH FAILED", error); delay(2500); displayAdminMode(); }
+        break;
+      }
     }
   }
 
@@ -3392,6 +3632,19 @@ StoryTracker tracker;
 
 unsigned long buttonPressStartTime = 0;
 bool buttonHeldForAdmin = false;
+bool buttonActionDispatched = false;
+
+bool shouldProcessCardScan(const String& cardUID) {
+  static String lastUid;
+  static unsigned long lastScanAt = 0;
+  String normalized = cardUID;
+  normalized.replace(" ", "");
+  unsigned long now = millis();
+  if (normalized == lastUid && now - lastScanAt < 1000UL) return false;
+  lastUid = normalized;
+  lastScanAt = now;
+  return true;
+}
 
 String formatUidForScan(String raw) {
   raw.trim();
@@ -3418,11 +3671,15 @@ void printSerialCommandHelp() {
   Serial.println("[SERIAL CMD] Commands:");
   Serial.println("  HELP                - show commands");
   Serial.println("  STATE               - print tracker state");
+  Serial.println("  CONFIG              - print cached game setup status");
+  Serial.println("  FACTORYRESET        - erase game setup and sessions, then reboot");
   Serial.println("  BTN                 - simulate button press");
   Serial.println("  RESET               - reset to badge/NPC flow");
   Serial.println("  NPCCLEAR            - clear saved NPC assignment");
   Serial.println("  MODE:<name>         - set mode MISSION|STORY|RELAY");
   Serial.println("  SCAN:<uid>          - simulate RFID scan");
+  Serial.println("  MODULES             - print Port A NFC/RFID2 and Port B RGB status");
+  Serial.println("  I2C                 - scan the Port A I2C bus");
   Serial.println("  Examples: SCAN:FAAC1307 | SCAN: FA AC 13 07");
 }
 
@@ -3437,6 +3694,9 @@ void handleSerialCommand(String line) {
     printSerialCommandHelp();
     return;
   }
+
+  if (upper == "CONFIG") { gameConfiguration.printStatus(); return; }
+  if (upper == "FACTORYRESET") { tracker.fullReset(); return; }
 
   if (upper == "STATE") {
     Serial.printf("[SERIAL CMD] state=%s mode=%d players=%d mission=%s\n",
@@ -3465,6 +3725,16 @@ void handleSerialCommand(String line) {
     Serial.println("[SERIAL CMD] Clearing NPC assignment");
     tracker.debugClearNpcAssignment();
     tracker.bumpActivity();
+    return;
+  }
+
+  if (upper == "MODULES") {
+    missionModules.printStatus();
+    return;
+  }
+
+  if (upper == "I2C") {
+    missionModules.scanPortAI2c();
     return;
   }
 
@@ -3567,6 +3837,17 @@ void setup() {
     return true;
   });
 
+  M5Dial.Display.setBrightness(128);
+  M5Dial.Display.fillScreen(TFT_BLACK);
+  M5Dial.Display.setTextDatum(MC_DATUM);
+  M5Dial.Display.setTextSize(1);
+  M5Dial.Display.setTextColor(TFT_WHITE);
+  M5Dial.Display.drawString("Starting mission dial", 120, 110);
+  M5Dial.Display.drawString("Checking reader...", 120, 134);
+  Serial.printf("[BOOT] before missionModules.begin heap=%u\n", (unsigned)ESP.getFreeHeap());
+  missionModules.begin();
+  Serial.printf("[BOOT] after missionModules.begin heap=%u\n", (unsigned)ESP.getFreeHeap());
+  missionModules.printStatus();
   Serial.printf("[BOOT] before tracker.begin heap=%u\n", (unsigned)ESP.getFreeHeap());
   tracker.begin();
   Serial.printf("[BOOT] after tracker.begin heap=%u\n", (unsigned)ESP.getFreeHeap());
@@ -3579,6 +3860,9 @@ void setup() {
 
 void loop() {
   M5Dial.update();
+  missionModules.update();
+  const auto& touch = M5Dial.Touch.getDetail();
+  const bool touchBegan = touch.wasPressed();
   // NOTE: do NOT call audioPlayer.update() here Ã¢â‚¬â€ it races with
   // waitForResponse() inside playAudioByName, stealing response bytes
 
@@ -3589,7 +3873,7 @@ void loop() {
     long enc = M5Dial.Encoder.read();
     if (enc != _lastEnc) { _lastEnc = enc; any = true; }
     if (M5Dial.BtnA.isPressed()) any = true;
-    if (M5Dial.Touch.getDetail().wasPressed()) any = true;
+    if (touchBegan) any = true;
     if (any) tracker.bumpActivity();
   }
 
@@ -3612,7 +3896,14 @@ void loop() {
 
   // Button hold actions (admin + mission overlay toggle)
   if (M5Dial.BtnA.isPressed()) {
-    if (buttonPressStartTime == 0) buttonPressStartTime = millis();
+    if (buttonPressStartTime == 0) {
+      buttonPressStartTime = millis();
+      if (tracker.trackerState == CONFIRM_PLAYERS ||
+          (tracker.trackerState == WAIT_FOR_BADGE && tracker.getPlayerCount() > 0)) {
+        tracker.handleButtonPress();
+        buttonActionDispatched = true;
+      }
+    }
     else if (!buttonHeldForAdmin) {
       unsigned long heldMs = millis() - buttonPressStartTime;
       if (tracker.trackerState == RUN_MISSION && tracker.canToggleMissionOverlayByHold() && heldMs >= 3000UL) {
@@ -3629,22 +3920,20 @@ void loop() {
       }
     }
   } else {
-    if (buttonPressStartTime > 0 && !buttonHeldForAdmin) { delay(300); tracker.handleButtonPress(); }
-    buttonPressStartTime = 0; buttonHeldForAdmin = false;
+    if (buttonPressStartTime > 0 && !buttonHeldForAdmin && !buttonActionDispatched) { tracker.handleButtonPress(); }
+    buttonPressStartTime = 0; buttonHeldForAdmin = false; buttonActionDispatched = false;
   }
 
   // Touch Ã¢â€ â€™ confirm players
-  auto touch = M5Dial.Touch.getDetail();
-  if (touch.wasPressed()) {
+  if (touchBegan) {
     if (tracker.trackerState == RUN_MISSION && tracker.handleMissionOverlayTouch(touch.x, touch.y)) {
       tracker.bumpActivity();
       delay(150);
     } else if (tracker.trackerState == CONFIRM_PLAYERS) {
       if (tracker.handleConfirmPlayersTouch(touch.x, touch.y)) {
-        delay(250);
       }
     } else if (tracker.trackerState == WAIT_FOR_BADGE && tracker.getPlayerCount() > 0) {
-      tracker.advanceFromBadgeScreen(); delay(300);
+      tracker.advanceFromBadgeScreen();
     }
   }
 
@@ -3672,10 +3961,21 @@ void loop() {
     }
     cardUID.toUpperCase();
     String sanitized = cardUID; sanitized.replace(" ","");
-    if (isOTAUpdateTag(sanitized)) { triggerGitHubUpdate(); return; }
-    tracker.processCardScan(cardUID);
+    if (shouldProcessCardScan(cardUID)) {
+      if (tracker.trackerState == SAFE_CRACK) {
+        safeCrack.handleBadge(cardUID);
+      } else {
+        if (isOTAUpdateTag(sanitized)) { triggerGitHubUpdate(); return; }
+        tracker.processCardScan(cardUID);
+      }
+      tracker.bumpActivity();
+    }
+  }
+
+  String externalCardUID;
+  if (missionModules.pollExternalNfc(externalCardUID) && shouldProcessCardScan(externalCardUID)) {
+    tracker.processCardScan(externalCardUID);
     tracker.bumpActivity();
-    delay(1000);
   }
 
   tracker.update();
